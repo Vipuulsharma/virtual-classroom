@@ -27,6 +27,7 @@ import ClassroomFilePanel from "../components/ClassroomFilePanel";
 import ExamModeModal from "../components/ExamModeModal";
 import TeacherTrustDashboard from "../components/TeacherTrustDashboard";
 import NetworkDiagnosticsModal from "../components/NetworkDiagnosticsModal";
+import AuditTrailModal from "../components/AuditTrailModal";
 import { AdaptiveQualityManager } from "../utils/adaptiveQualityManager";
 import {
   IconMic,
@@ -109,7 +110,9 @@ function Classroom() {
   // Reliable stable ref callback: attaches stream immediately when <video> mounts and avoids reloads
   const handleLocalVideoRef = useCallback((node) => {
     localVideoRef.current = node;
-    const stream = localStreamRef.current || persistentLocalStream;
+    const stream = isSharingScreenRef.current && screenStreamRef.current
+      ? screenStreamRef.current
+      : (localStreamRef.current || persistentLocalStream);
     if (node && stream) {
       if (node.srcObject !== stream) {
         node.srcObject = stream;
@@ -142,12 +145,24 @@ function Classroom() {
   // Ref tracking already admitted student keys so teacher never receives duplicate knocking alerts
   const admittedStudentsRef = useRef(new Set());
   const executeStudentKnockRef = useRef(null);
+  const stopScreenShareRef = useRef(null);
 
   // Device Controls
   const [micEnabled, setMicEnabled] = useState(true);
   const [cameraEnabled, setCameraEnabled] = useState(true);
+  const [handRaised, setHandRaised] = useState(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState("user");
+  const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
+  const [pinnedSocketId, setPinnedSocketId] = useState(null);
+  const [activePresenter, setActivePresenter] = useState(null); // { socketId, userName, role }
+  const [showMobilePresentModal, setShowMobilePresentModal] = useState(false);
   const [status, setStatus] = useState("Connecting to secure classroom...");
   const [toastMessage, setToastMessage] = useState("");
+
+  const micEnabledRef = useRef(true);
+  const cameraEnabledRef = useRef(true);
+  const handRaisedRef = useRef(false);
+  const mobileCanvasCleanupRef = useRef(null);
 
   // Adaptive SFU & Network Diagnostics
   const qualityManagerRef = useRef(null);
@@ -234,10 +249,13 @@ function Classroom() {
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [stepUpReason, setStepUpReason] = useState("general");
   const [teacherTrustDrawerOpen, setTeacherTrustDrawerOpen] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [mySocketId, setMySocketId] = useState("");
 
   // Screen Share Stream Ref
   const screenStreamRef = useRef(null);
   const [isSharingScreen, setIsSharingScreen] = useState(false);
+  const isSharingScreenRef = useRef(false);
 
   // Check backend server health on mount & wake up Render instance
   const checkHealth = useCallback(async () => {
@@ -399,6 +417,7 @@ function Classroom() {
 
     socket.on("connect", () => {
       console.log("Socket connected:", socket.id);
+      setMySocketId(socket.id || "");
       setServerOnline(true);
 
       socket.emit("join-classroom", {
@@ -406,7 +425,10 @@ function Classroom() {
         role,
         userName,
         userEmail,
-        userId: currentUserId
+        userId: currentUserId,
+        micEnabled: micEnabledRef.current,
+        cameraEnabled: cameraEnabledRef.current,
+        handRaised: handRaisedRef.current
       });
 
       setStatus(isTeacher ? "Session live (Host)" : "Connected. In Waiting Room...");
@@ -520,10 +542,12 @@ function Classroom() {
         const audioTrack = localStreamRef.current.getAudioTracks()[0];
         if (audioTrack) {
           audioTrack.enabled = !mute;
-          setMicEnabled(!mute);
-          showToast(mute ? "🔇 The teacher has muted your microphone" : "🎤 The teacher has unmuted your microphone");
         }
       }
+      micEnabledRef.current = !mute;
+      setMicEnabled(!mute);
+      socket.emit("media-state-changed", { micEnabled: !mute });
+      showToast(mute ? "🔇 The teacher has muted your microphone" : "🎤 The teacher has enabled your microphone");
     });
 
     socket.on("force-camera-state", ({ videoOff }) => {
@@ -531,9 +555,42 @@ function Classroom() {
         const videoTrack = localStreamRef.current.getVideoTracks()[0];
         if (videoTrack) {
           videoTrack.enabled = !videoOff;
-          setCameraEnabled(!videoOff);
-          showToast(videoOff ? "🚫 The teacher has turned off your camera" : "📹 The teacher has enabled your camera");
         }
+      }
+      cameraEnabledRef.current = !videoOff;
+      setCameraEnabled(!videoOff);
+      socket.emit("media-state-changed", { cameraEnabled: !videoOff });
+      showToast(videoOff ? "🚫 The teacher has turned off your camera" : "📹 The teacher has enabled your camera");
+    });
+
+    socket.on("force-hand-lowered", () => {
+      handRaisedRef.current = false;
+      setHandRaised(false);
+      showToast("✋ The teacher lowered your raised hand");
+    });
+
+    socket.on("force-stop-screen-share", ({ reason }) => {
+      stopScreenShareRef.current?.(true);
+      showToast(reason || "🔒 Screen sharing was stopped by the host.");
+    });
+
+    socket.on("participant-media-state-changed", ({ socketId: pSocketId, userName: pName, micEnabled: pMic, cameraEnabled: pCam, handRaised: pHand }) => {
+      if (!pSocketId) return;
+      setRemoteUserData((prev) => {
+        const existing = prev[pSocketId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [pSocketId]: {
+            ...existing,
+            ...(typeof pMic === "boolean" ? { micEnabled: pMic } : {}),
+            ...(typeof pCam === "boolean" ? { cameraEnabled: pCam } : {}),
+            ...(typeof pHand === "boolean" ? { handRaised: pHand } : {})
+          }
+        };
+      });
+      if (isTeacher && pHand === true) {
+        showToast(`✋ ${pName || "Student"} raised their hand!`);
       }
     });
 
@@ -546,13 +603,19 @@ function Classroom() {
       for (const user of validUsers) {
         setRemoteUserData((prev) => ({
           ...prev,
-          [user.socketId]: { role: user.role, userName: user.userName }
+          [user.socketId]: {
+            role: user.role,
+            userName: user.userName,
+            micEnabled: user.micEnabled !== false,
+            cameraEnabled: user.cameraEnabled !== false,
+            handRaised: Boolean(user.handRaised)
+          }
         }));
         await createOffer(user.socketId);
       }
     });
 
-    socket.on("user-joined", ({ socketId, role: participantRole, userName: participantName, userEmail: participantEmail }) => {
+    socket.on("user-joined", ({ socketId, role: participantRole, userName: participantName, userEmail: participantEmail, micEnabled: pMic, cameraEnabled: pCam, handRaised: pHand }) => {
       if (!isTeacher && participantRole !== "teacher") {
         return;
       }
@@ -564,7 +627,10 @@ function Classroom() {
         ...prev,
         [socketId]: {
           role: participantRole,
-          userName: participantName || (participantRole === "teacher" ? "Teacher" : "Student")
+          userName: participantName || (participantRole === "teacher" ? "Teacher" : "Student"),
+          micEnabled: pMic !== false,
+          cameraEnabled: pCam !== false,
+          handRaised: Boolean(pHand)
         }
       }));
       setWaitingStudents((prev) => prev.filter((s) => s.socketId !== socketId && (!participantEmail || s.userEmail !== participantEmail)));
@@ -609,6 +675,8 @@ function Classroom() {
         delete updated[socketId];
         return updated;
       });
+      setActivePresenter((prev) => (prev?.socketId === socketId ? null : prev));
+      setPinnedSocketId((prev) => (prev === socketId ? null : prev));
       setRemoteUserData((prev) => {
         const userObj = prev[socketId];
         const displayName = leftUserName || userObj?.userName || (leftRole === "teacher" ? "Teacher" : "Student");
@@ -690,8 +758,18 @@ function Classroom() {
       setChatMessages((prev) => [...prev, msg]);
     });
 
-    socket.on("participant-screen-share-changed", ({ userName: sharerName, isSharing }) => {
-      showToast(`🖥️ ${sharerName} ${isSharing ? "started" : "stopped"} screen sharing`);
+    socket.on("participant-screen-share-changed", ({ socketId: sharerId, userName: sharerName, role: sharerRole, isSharing }) => {
+      if (isSharing) {
+        setActivePresenter({ socketId: sharerId, userName: sharerName || "Presenter", role: sharerRole });
+        if (sharerId !== socket.id) {
+          showToast(`🖥️ ${sharerName || "Presenter"} is presenting their screen`);
+        }
+      } else {
+        setActivePresenter((prev) => (!prev || prev.socketId === sharerId ? null : prev));
+        if (sharerId !== socket.id) {
+          showToast(`🖥️ ${sharerName || "Presenter"} stopped presenting`);
+        }
+      }
     });
 
     socket.on("capability-denied", ({ capability, message }) => {
@@ -769,6 +847,48 @@ function Classroom() {
   useEffect(() => {
     let mounted = true;
 
+    const detectCameras = async () => {
+      try {
+        if (navigator.mediaDevices?.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === "videoinput");
+          if (mounted) setHasMultipleCameras(videoInputs.length > 1);
+        }
+      } catch (e) {}
+    };
+
+    const attachAndRenegotiate = async (stream) => {
+      for (const [targetSocketId, peer] of Object.entries(peerConnectionsRef.current)) {
+        const senders = peer.getSenders ? peer.getSenders() : [];
+        let addedAny = false;
+        stream.getTracks().forEach((track) => {
+          // If sharing screen, don't overwrite the screen video track with camera video track
+          if (track.kind === "video" && isSharingScreenRef.current && screenStreamRef.current) {
+            return;
+          }
+          const alreadyAdded = senders.some((s) => s.track && s.track.id === track.id);
+          const sameKindSender = senders.find((s) => s.track && s.track.kind === track.kind);
+          if (!alreadyAdded) {
+            if (sameKindSender) {
+              sameKindSender.replaceTrack(track).catch(() => {});
+            } else {
+              try {
+                peer.addTrack(track, stream);
+                addedAny = true;
+              } catch (e) {}
+            }
+          }
+        });
+        if (addedAny && socketRef.current && peer.signalingState === "stable") {
+          try {
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
+            socketRef.current.emit("offer", { offer, target: targetSocketId });
+          } catch (e) {}
+        }
+      }
+    };
+
     const startMedia = async () => {
       // Reuse existing active stream if available
       const existing = localStreamRef.current || persistentLocalStream;
@@ -779,44 +899,73 @@ function Classroom() {
           localVideoRef.current.srcObject = existing;
           localVideoRef.current.play().catch(() => {});
         }
+        detectCameras();
         return;
       }
 
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStatus("Camera/mic not supported in this browser.");
+        return;
+      }
+
+      let stream = null;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user" },
           audio: true
         });
-
-        if (!mounted) {
-          stream.getTracks().forEach((track) => track.stop());
-          return;
+      } catch (primaryErr) {
+        // Fallback: try audio-only or video-only if one device is missing or denied
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          cameraEnabledRef.current = false;
+          setCameraEnabled(false);
+        } catch (audioErr) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            micEnabledRef.current = false;
+            setMicEnabled(false);
+          } catch (videoErr) {
+            console.error("Camera/Mic error:", primaryErr);
+            setStatus("Camera/mic permission needed. You can still listen & chat.");
+            micEnabledRef.current = false;
+            cameraEnabledRef.current = false;
+            setMicEnabled(false);
+            setCameraEnabled(false);
+            return;
+          }
         }
-
-        localStreamRef.current = stream;
-        persistentLocalStream = stream;
-
-        if (localVideoRef.current && localVideoRef.current.srcObject !== stream) {
-          localVideoRef.current.srcObject = stream;
-          localVideoRef.current.play().catch(() => {});
-        }
-
-        // Attach tracks to any established WebRTC peer connections
-        Object.values(peerConnectionsRef.current).forEach((peer) => {
-          const senders = peer.getSenders ? peer.getSenders() : [];
-          stream.getTracks().forEach((track) => {
-            const alreadyAdded = senders.some((s) => s.track && s.track.id === track.id);
-            if (!alreadyAdded) {
-              try {
-                peer.addTrack(track, stream);
-              } catch (e) {}
-            }
-          });
-        });
-      } catch (error) {
-        console.error("Camera error:", error);
-        setStatus("Camera/mic access error. You may need to grant browser permissions.");
       }
+
+      if (!mounted) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      localStreamRef.current = stream;
+      persistentLocalStream = stream;
+
+      const hasAudio = stream.getAudioTracks().length > 0;
+      const hasVideo = stream.getVideoTracks().length > 0;
+      micEnabledRef.current = hasAudio;
+      cameraEnabledRef.current = hasVideo;
+      setMicEnabled(hasAudio);
+      setCameraEnabled(hasVideo);
+
+      if (socketRef.current?.connected) {
+        socketRef.current.emit("media-state-changed", {
+          micEnabled: hasAudio,
+          cameraEnabled: hasVideo
+        });
+      }
+
+      if (localVideoRef.current && !isSharingScreenRef.current) {
+        localVideoRef.current.srcObject = stream;
+        localVideoRef.current.play().catch(() => {});
+      }
+
+      detectCameras();
+      await attachAndRenegotiate(stream);
     };
 
     startMedia();
@@ -830,14 +979,29 @@ function Classroom() {
 
   // 2. Attach local stream to video element whenever video element appears or admission status changes
   useEffect(() => {
-    const stream = localStreamRef.current || persistentLocalStream;
+    const stream = isSharingScreenRef.current && screenStreamRef.current
+      ? screenStreamRef.current
+      : (localStreamRef.current || persistentLocalStream);
     if (localVideoRef.current && stream) {
       if (localVideoRef.current.srcObject !== stream) {
         localVideoRef.current.srcObject = stream;
         localVideoRef.current.play().catch(() => {});
       }
     }
-  }, [admissionStatus]);
+    // If student was admitted via HTTP poll / BroadcastChannel, ensure socket syncs room & WebRTC
+    if (!isTeacher && admissionStatus === "admitted" && socketRef.current?.connected) {
+      socketRef.current.emit("join-classroom", {
+        classroomId: cleanClassroomId,
+        role,
+        userName,
+        userEmail,
+        userId: currentUserId,
+        micEnabled: micEnabledRef.current,
+        cameraEnabled: cameraEnabledRef.current,
+        handRaised: handRaisedRef.current
+      });
+    }
+  }, [admissionStatus, isSharingScreen, isTeacher, cleanClassroomId, role, userName, userEmail, currentUserId]);
 
   // 3. Connect socket on mount and cleanup only on unmount
   useEffect(() => {
@@ -1018,7 +1182,18 @@ function Classroom() {
       qualityManagerRef.current.setPeerConnection(peer);
     }
 
-    if (localStreamRef.current) {
+    // If screen sharing is active, send screen video track + mic audio track so late joiners see the presentation!
+    if (isSharingScreenRef.current && screenStreamRef.current) {
+      const screenVideoTrack = screenStreamRef.current.getVideoTracks()[0];
+      if (screenVideoTrack) {
+        peer.addTrack(screenVideoTrack, screenStreamRef.current);
+      }
+      if (localStreamRef.current) {
+        localStreamRef.current.getAudioTracks().forEach((audioTrack) => {
+          peer.addTrack(audioTrack, localStreamRef.current);
+        });
+      }
+    } else if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         peer.addTrack(track, localStreamRef.current);
       });
@@ -1034,9 +1209,12 @@ function Classroom() {
     };
 
     peer.ontrack = (event) => {
+      const incomingStream = event.streams && event.streams[0]
+        ? event.streams[0]
+        : new MediaStream([event.track]);
       setRemoteStreams((prev) => ({
         ...prev,
-        [targetSocketId]: event.streams[0]
+        [targetSocketId]: incomingStream
       }));
     };
 
@@ -1045,6 +1223,7 @@ function Classroom() {
 
   const createOffer = async (targetSocketId) => {
     const peer = createPeerConnection(targetSocketId);
+    if (peer.signalingState !== "stable") return;
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
 
@@ -1058,6 +1237,11 @@ function Classroom() {
 
   const handleOffer = async (offer, senderSocketId) => {
     const peer = createPeerConnection(senderSocketId);
+    if (peer.signalingState !== "stable") {
+      try {
+        await peer.setLocalDescription({ type: "rollback" });
+      } catch (e) {}
+    }
     await peer.setRemoteDescription(new RTCSessionDescription(offer));
     const answer = await peer.createAnswer();
     await peer.setLocalDescription(answer);
@@ -1067,6 +1251,26 @@ function Classroom() {
         answer,
         target: senderSocketId
       });
+    }
+  };
+
+  // Shared helper: replace video track across all peers, or addTrack + renegotiate if no video sender exists
+  const syncVideoTrackToPeers = async (videoTrack, ownerStream) => {
+    for (const [targetSocketId, peer] of Object.entries(peerConnectionsRef.current)) {
+      const senders = peer.getSenders ? peer.getSenders() : [];
+      const videoSender = senders.find((s) => s.track && s.track.kind === "video");
+      if (videoSender) {
+        await videoSender.replaceTrack(videoTrack).catch(() => {});
+      } else if (videoTrack && ownerStream) {
+        try {
+          peer.addTrack(videoTrack, ownerStream);
+          if (socketRef.current && peer.signalingState === "stable") {
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
+            socketRef.current.emit("offer", { offer, target: targetSocketId });
+          }
+        } catch (e) {}
+      }
     }
   };
 
@@ -1083,7 +1287,13 @@ function Classroom() {
       const audioTrack = localStreamRef.current.getAudioTracks()[0];
       if (audioTrack) {
         audioTrack.enabled = !audioTrack.enabled;
+        micEnabledRef.current = audioTrack.enabled;
         setMicEnabled(audioTrack.enabled);
+        if (socketRef.current?.connected) {
+          socketRef.current.emit("media-state-changed", { micEnabled: audioTrack.enabled });
+        }
+      } else {
+        showToast("🎤 No microphone track available");
       }
     }
   };
@@ -1100,9 +1310,150 @@ function Classroom() {
       const videoTrack = localStreamRef.current.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.enabled = !videoTrack.enabled;
+        cameraEnabledRef.current = videoTrack.enabled;
         setCameraEnabled(videoTrack.enabled);
+        if (socketRef.current?.connected) {
+          socketRef.current.emit("media-state-changed", { cameraEnabled: videoTrack.enabled });
+        }
+      } else {
+        showToast("📹 No camera track available");
       }
     }
+  };
+
+  const toggleHandRaise = () => {
+    const next = !handRaisedRef.current;
+    handRaisedRef.current = next;
+    setHandRaised(next);
+    if (socketRef.current?.connected) {
+      socketRef.current.emit("media-state-changed", { handRaised: next });
+    }
+    showToast(next ? "✋ Hand raised! The teacher has been notified." : "Hand lowered");
+  };
+
+  const switchCamera = async () => {
+    if (isSharingScreenRef.current) {
+      showToast("Stop presenting before switching camera.");
+      return;
+    }
+    const nextFacing = cameraFacingMode === "user" ? "environment" : "user";
+    try {
+      let newStream = null;
+      try {
+        newStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { exact: nextFacing } }
+        });
+      } catch (e) {
+        newStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: nextFacing }
+        });
+      }
+
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (!newVideoTrack) return;
+
+      newVideoTrack.enabled = cameraEnabledRef.current;
+
+      if (localStreamRef.current) {
+        const oldVideoTracks = localStreamRef.current.getVideoTracks();
+        oldVideoTracks.forEach((t) => {
+          localStreamRef.current.removeTrack(t);
+          t.stop();
+        });
+        localStreamRef.current.addTrack(newVideoTrack);
+      } else {
+        localStreamRef.current = newStream;
+      }
+      persistentLocalStream = localStreamRef.current;
+
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+        localVideoRef.current.play().catch(() => {});
+      }
+
+      await syncVideoTrackToPeers(newVideoTrack, localStreamRef.current);
+      setCameraFacingMode(nextFacing);
+      showToast(nextFacing === "environment" ? "📷 Switched to Rear Camera" : "🤳 Switched to Front Camera");
+    } catch (err) {
+      console.warn("Switch camera error:", err);
+      showToast("⚠️ Unable to switch camera on this device.");
+    }
+  };
+
+  // Activate a presentation stream (native screen capture OR mobile slide canvas)
+  const activatePresentationStream = async (displayStream, label = "Screen") => {
+    if (mobileCanvasCleanupRef.current) {
+      mobileCanvasCleanupRef.current();
+      mobileCanvasCleanupRef.current = null;
+    }
+
+    screenStreamRef.current = displayStream;
+    isSharingScreenRef.current = true;
+    setIsSharingScreen(true);
+    setShowMobilePresentModal(false);
+
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = displayStream;
+      localVideoRef.current.play().catch(() => {});
+    }
+
+    const screenTrack = displayStream.getVideoTracks()[0];
+    await syncVideoTrackToPeers(screenTrack, displayStream);
+
+    if (socketRef.current) {
+      socketRef.current.emit("screen-share-status", { isSharing: true });
+      setActivePresenter({
+        socketId: socketRef.current.id,
+        userName,
+        role
+      });
+    }
+
+    showToast(`🖥️ ${label} presentation is live!`);
+
+    if (screenTrack) {
+      screenTrack.onended = () => {
+        stopScreenShareRef.current?.();
+      };
+    }
+  };
+
+  // Mobile APK / WebView Fallback: Share an Image / Slide via Canvas Video Stream
+  const startImageSlideShare = (file) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = async () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1280;
+        canvas.height = 720;
+        const ctx = canvas.getContext("2d");
+
+        const drawSlide = () => {
+          ctx.fillStyle = "#0b1120";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+          const w = img.width * scale;
+          const h = img.height * scale;
+          const x = (canvas.width - w) / 2;
+          const y = (canvas.height - h) / 2;
+          ctx.drawImage(img, x, y, w, h);
+        };
+
+        drawSlide();
+        const stream = canvas.captureStream ? canvas.captureStream(10) : null;
+        if (!stream) {
+          showToast("⚠️ Presentation stream not supported on this device.");
+          return;
+        }
+        const refreshInterval = setInterval(drawSlide, 500);
+        mobileCanvasCleanupRef.current = () => clearInterval(refreshInterval);
+        await activatePresentationStream(stream, `Slide (${file.name})`);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
   };
 
   // Screen Share Handling (Requires Trust >= 70)
@@ -1114,66 +1465,65 @@ function Classroom() {
       return;
     }
 
+    const hasDisplayMedia =
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getDisplayMedia === "function";
+
+    if (!hasDisplayMedia) {
+      // Android WebView / mobile browsers without getDisplayMedia: open mobile presentation picker
+      setShowMobilePresentModal(true);
+      return;
+    }
+
     try {
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
+        video: { cursor: "always" },
         audio: false
       });
-
-      screenStreamRef.current = displayStream;
-      setIsSharingScreen(true);
-
-      const screenTrack = displayStream.getVideoTracks()[0];
-
-      // Replace video track in established WebRTC peer connections
-      Object.values(peerConnectionsRef.current).forEach((peer) => {
-        const senders = peer.getSenders();
-        const videoSender = senders.find((s) => s.track && s.track.kind === "video");
-        if (videoSender) {
-          videoSender.replaceTrack(screenTrack);
-        }
-      });
-
-      if (socketRef.current) {
-        socketRef.current.emit("screen-share-status", { isSharing: true });
-      }
-
-      showToast("🖥️ Screen sharing active!");
-
-      screenTrack.onended = () => {
-        stopScreenShare();
-      };
+      await activatePresentationStream(displayStream, "Screen");
     } catch (err) {
-      console.warn("Screen share cancelled:", err);
+      console.warn("Screen share error:", err);
+      if (err?.name === "NotSupportedError" || err?.name === "TypeError") {
+        setShowMobilePresentModal(true);
+      } else if (err?.name !== "NotAllowedError" && err?.name !== "AbortError") {
+        showToast("⚠️ Screen share unavailable on this browser.");
+      }
     }
   };
 
-  const stopScreenShare = () => {
+  const stopScreenShare = async (silent = false) => {
+    if (mobileCanvasCleanupRef.current) {
+      mobileCanvasCleanupRef.current();
+      mobileCanvasCleanupRef.current = null;
+    }
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     }
+    isSharingScreenRef.current = false;
     setIsSharingScreen(false);
 
     // Restore camera video track
     if (localStreamRef.current) {
-      const cameraTrack = localStreamRef.current.getVideoTracks()[0];
-      if (cameraTrack) {
-        Object.values(peerConnectionsRef.current).forEach((peer) => {
-          const senders = peer.getSenders();
-          const videoSender = senders.find((s) => s.track && s.track.kind === "video");
-          if (videoSender) {
-            videoSender.replaceTrack(cameraTrack);
-          }
-        });
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+        localVideoRef.current.play().catch(() => {});
       }
+      const cameraTrack = localStreamRef.current.getVideoTracks()[0] || null;
+      await syncVideoTrackToPeers(cameraTrack, localStreamRef.current);
     }
 
     if (socketRef.current) {
       socketRef.current.emit("screen-share-status", { isSharing: false });
+      setActivePresenter((prev) => (prev?.socketId === socketRef.current?.id ? null : prev));
     }
-    showToast("Screen sharing stopped");
+    if (!silent) {
+      showToast("Screen sharing stopped");
+    }
   };
+
+  stopScreenShareRef.current = stopScreenShare;
 
   // Step-Up Verification Success Handler (+20 Boost)
   const handleStepUpSuccess = (method) => {
@@ -1249,11 +1599,16 @@ function Classroom() {
 
   const leaveClassroom = () => {
     setShowLeaveConfirmModal(false);
+    if (mobileCanvasCleanupRef.current) {
+      mobileCanvasCleanupRef.current();
+      mobileCanvasCleanupRef.current = null;
+    }
     stopPersistentStream();
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     }
+    isSharingScreenRef.current = false;
     localStreamRef.current = null;
     if (socketRef.current) {
       socketRef.current.emit("leave-classroom");
@@ -1263,11 +1618,16 @@ function Classroom() {
 
   const endClassroomForAll = () => {
     setShowLeaveConfirmModal(false);
+    if (mobileCanvasCleanupRef.current) {
+      mobileCanvasCleanupRef.current();
+      mobileCanvasCleanupRef.current = null;
+    }
     stopPersistentStream();
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     }
+    isSharingScreenRef.current = false;
     localStreamRef.current = null;
     if (socketRef.current && isTeacher) {
       socketRef.current.emit("teacher-end-class-for-all", { classroomId: cleanClassroomId });
@@ -1448,38 +1808,103 @@ function Classroom() {
       if (socketRef.current && isTeacher) {
         socketRef.current.emit("kick-student", {
           socketId: studentSocketId,
-          classroomId,
+          classroomId: cleanClassroomId,
           reason: "You were removed from the class by the teacher."
         });
+        setRemoteUserData((prev) => {
+          const updated = { ...prev };
+          delete updated[studentSocketId];
+          return updated;
+        });
+        setRemoteStreams((prev) => {
+          const updated = { ...prev };
+          delete updated[studentSocketId];
+          return updated;
+        });
+        setPinnedSocketId((prev) => (prev === studentSocketId ? null : prev));
         showToast("Student removed from class.");
       }
     }
   };
 
-  const handleRemoteMuteStudent = (studentSocketId) => {
+  const handleRemoteMuteStudent = (studentSocketId, currentlyMuted = false) => {
     if (socketRef.current && isTeacher) {
+      const nextMute = !currentlyMuted;
       socketRef.current.emit("teacher-remote-mute", {
         targetSocketId: studentSocketId,
-        mute: true
+        mute: nextMute
       });
-      showToast("Sent remote mute command to student.");
+      setRemoteUserData((prev) => {
+        const existing = prev[studentSocketId];
+        if (!existing) return prev;
+        return { ...prev, [studentSocketId]: { ...existing, micEnabled: !nextMute } };
+      });
+      showToast(nextMute ? "Muted student's microphone." : "Requested student to unmute.");
     }
   };
 
-  const handleRemoteVideoToggle = (studentSocketId) => {
+  const handleRemoteVideoToggle = (studentSocketId, currentlyOff = false) => {
     if (socketRef.current && isTeacher) {
+      const nextVideoOff = !currentlyOff;
       socketRef.current.emit("teacher-remote-video", {
         targetSocketId: studentSocketId,
-        videoOff: true
+        videoOff: nextVideoOff
       });
-      showToast("Sent camera disable command to student.");
+      setRemoteUserData((prev) => {
+        const existing = prev[studentSocketId];
+        if (!existing) return prev;
+        return { ...prev, [studentSocketId]: { ...existing, cameraEnabled: !nextVideoOff } };
+      });
+      showToast(nextVideoOff ? "Turned off student's camera." : "Enabled student's camera.");
     }
   };
 
   const handleMuteAll = () => {
     if (socketRef.current && isTeacher) {
-      socketRef.current.emit("teacher-mute-all", { classroomId });
+      socketRef.current.emit("teacher-mute-all", { classroomId: cleanClassroomId });
+      setRemoteUserData((prev) => {
+        const next = { ...prev };
+        Object.keys(next).forEach((k) => {
+          if (next[k]?.role !== "teacher") {
+            next[k] = { ...next[k], micEnabled: false };
+          }
+        });
+        return next;
+      });
       showToast("Muted all students in the classroom.");
+    }
+  };
+
+  const handleStopStudentScreenShare = (studentSocketId) => {
+    if (socketRef.current && isTeacher) {
+      socketRef.current.emit("teacher-stop-screen-share", { targetSocketId: studentSocketId });
+      setActivePresenter(null);
+      showToast("Stopped student's screen presentation.");
+    }
+  };
+
+  const handleLowerHand = (studentSocketId) => {
+    if (socketRef.current && isTeacher) {
+      socketRef.current.emit("teacher-lower-hand", { targetSocketId: studentSocketId });
+      setRemoteUserData((prev) => {
+        const existing = prev[studentSocketId];
+        if (!existing) return prev;
+        return { ...prev, [studentSocketId]: { ...existing, handRaised: false } };
+      });
+    }
+  };
+
+  const handleLowerAllHands = () => {
+    if (socketRef.current && isTeacher) {
+      socketRef.current.emit("teacher-lower-all-hands");
+      setRemoteUserData((prev) => {
+        const next = { ...prev };
+        Object.keys(next).forEach((k) => {
+          if (next[k]) next[k] = { ...next[k], handRaised: false };
+        });
+        return next;
+      });
+      showToast("Lowered all raised hands.");
     }
   };
 
@@ -1497,6 +1922,43 @@ function Classroom() {
           <p className="waiting-desc">
             Your identity has been verified via OTP. The classroom host (Teacher) has received your request and will admit you into the live session shortly.
           </p>
+
+          {/* Google Meet Style Pre-Join Camera & Mic Check */}
+          <div className="waiting-av-preview">
+            <div className="waiting-av-video-box">
+              {cameraEnabled ? (
+                <video
+                  ref={handleLocalVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                />
+              ) : (
+                <div className="waiting-av-off-slate">
+                  <IconVideoOff size={26} />
+                  <span>Camera is off</span>
+                </div>
+              )}
+            </div>
+            <div className="waiting-av-toggles">
+              <button
+                type="button"
+                onClick={toggleMicrophone}
+                className={`waiting-av-btn ${micEnabled ? "on" : "off"}`}
+              >
+                {micEnabled ? <IconMic size={15} /> : <IconMicOff size={15} />}
+                <span>{micEnabled ? "Mic On" : "Mic Off"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleCamera}
+                className={`waiting-av-btn ${cameraEnabled ? "on" : "off"}`}
+              >
+                {cameraEnabled ? <IconVideo size={15} /> : <IconVideoOff size={15} />}
+                <span>{cameraEnabled ? "Camera On" : "Camera Off"}</span>
+              </button>
+            </div>
+          </div>
 
           <div className="waiting-meta-strip">
             <div className="waiting-meta-item">
@@ -1830,12 +2292,34 @@ function Classroom() {
             </div>
           )}
 
-          {/* Main Stage: Highlights the Teacher's Feed */}
-          <div className={`student-teacher-stage ${isFullscreenVideo ? "fullscreen-stage" : ""}`}>
+          {/* Main Stage: Highlights the Teacher's Feed (or Self Presentation Preview) */}
+          <div className={`student-teacher-stage ${isFullscreenVideo ? "fullscreen-stage" : ""} ${(isSharingScreen || activePresenter?.socketId === teacherSocketId) ? "presenting-stage" : ""}`}>
             <div className="teacher-stage-badge">
               <IconUser size={14} />
-              <span>{teacherDisplayName} (Instructor)</span>
+              <span>
+                {isSharingScreen
+                  ? "🖥️ You are presenting your screen"
+                  : activePresenter?.socketId === teacherSocketId
+                  ? `🖥️ ${teacherDisplayName} is presenting`
+                  : `${teacherDisplayName} (Instructor)`}
+              </span>
+              {!isSharingScreen && teacherUserEntry?.[1]?.micEnabled === false && (
+                <span className="stage-muted-pill" title="Instructor Muted">
+                  <IconMicOff size={12} /> Muted
+                </span>
+              )}
             </div>
+
+            {isSharingScreen && (
+              <button
+                type="button"
+                onClick={() => stopScreenShare()}
+                className="stop-presenting-banner-btn"
+              >
+                <IconX size={13} />
+                <span>Stop Presenting</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -1846,10 +2330,19 @@ function Classroom() {
               <span>{isFullscreenVideo ? "⛶ Exit" : "⛶ Fullscreen"}</span>
             </button>
 
-            {teacherStream ? (
+            {isSharingScreen ? (
+              <video
+                ref={handleLocalVideoRef}
+                autoPlay
+                muted
+                playsInline
+                className="unmirrored-video"
+              />
+            ) : teacherStream ? (
               <video
                 autoPlay
                 playsInline
+                className={activePresenter?.socketId === teacherSocketId ? "unmirrored-video" : ""}
                 ref={(v) => {
                   if (v && v.srcObject !== teacherStream) {
                     v.srcObject = teacherStream;
@@ -1870,19 +2363,41 @@ function Classroom() {
               </div>
             )}
 
-            {/* Student's Own Floating Preview (Picture-in-Picture) */}
+            {/* Floating Picture-in-Picture (Student Self Cam, or Teacher Cam when Student is Presenting) */}
             <div className="student-self-pip">
-              <video
-                ref={handleLocalVideoRef}
-                autoPlay
-                muted
-                playsInline
-              />
+              {isSharingScreen ? (
+                teacherStream ? (
+                  <video
+                    autoPlay
+                    playsInline
+                    ref={(v) => {
+                      if (v && v.srcObject !== teacherStream) {
+                        v.srcObject = teacherStream;
+                      }
+                    }}
+                  />
+                ) : (
+                  <div className="pip-off-placeholder">
+                    <IconUser size={22} />
+                  </div>
+                )
+              ) : (
+                <video
+                  ref={handleLocalVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className={cameraFacingMode === "environment" ? "unmirrored-video" : ""}
+                />
+              )}
               <div className="student-pip-label">
                 <span style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                  <IconUser size={12} /> You ({userName})
+                  <IconUser size={12} /> {isSharingScreen ? teacherDisplayName : `You (${userName})`}
                 </span>
-                <span>{micEnabled ? <IconMic size={13} /> : <IconMicOff size={13} style={{ color: "#f43f5e" }} />}</span>
+                <span>
+                  {handRaised && !isSharingScreen && <span style={{ marginRight: "4px" }}>✋</span>}
+                  {micEnabled ? <IconMic size={13} /> : <IconMicOff size={13} style={{ color: "#f43f5e" }} />}
+                </span>
               </div>
             </div>
           </div>
@@ -1914,28 +2429,118 @@ function Classroom() {
             </div>
           )}
 
-          <div className="classroom-layout">
-          {/* Main Stage (Teacher Host Video) */}
-          <div className={`teacher-main ${isFullscreenVideo ? "fullscreen-stage" : ""}`}>
-            <button
-              type="button"
-              onClick={() => setIsFullscreenVideo(!isFullscreenVideo)}
-              className="stage-fullscreen-btn"
-              title={isFullscreenVideo ? "Exit Fullscreen" : "Fullscreen Video"}
-            >
-              <span>{isFullscreenVideo ? "⛶ Exit" : "⛶ Fullscreen"}</span>
-            </button>
-            <video
-              ref={handleLocalVideoRef}
-              autoPlay
-              muted
-              playsInline
-            />
-            <div className="main-video-label">
-              <IconUser size={14} />
-              <span>{userName} (You - Host)</span>
-            </div>
-          </div>
+          {(() => {
+            // Google Meet Spotlight Priority for Teacher Stage:
+            // 1) Self Screen Share -> 2) Active Student Presenter -> 3) Pinned Student -> 4) Teacher Camera
+            const studentPresenterId =
+              !isSharingScreen &&
+              activePresenter &&
+              activePresenter.socketId !== mySocketId &&
+              remoteStreams[activePresenter.socketId]
+                ? activePresenter.socketId
+                : null;
+            const spotlightId = studentPresenterId || (pinnedSocketId && remoteStreams[pinnedSocketId] ? pinnedSocketId : null);
+            const spotlightStream = spotlightId ? remoteStreams[spotlightId] : null;
+            const spotlightMeta = spotlightId ? remoteUserData[spotlightId] : null;
+            const isStagePresenting = isSharingScreen || Boolean(studentPresenterId);
+
+            return (
+              <div className="classroom-layout">
+                {/* Main Stage (Teacher Host Video or Active Presenter / Pinned Student) */}
+                <div className={`teacher-main ${isFullscreenVideo ? "fullscreen-stage" : ""} ${isStagePresenting ? "presenting-stage" : ""}`}>
+                  <button
+                    type="button"
+                    onClick={() => setIsFullscreenVideo(!isFullscreenVideo)}
+                    className="stage-fullscreen-btn"
+                    title={isFullscreenVideo ? "Exit Fullscreen" : "Fullscreen Video"}
+                  >
+                    <span>{isFullscreenVideo ? "⛶ Exit" : "⛶ Fullscreen"}</span>
+                  </button>
+
+                  {isSharingScreen && (
+                    <button
+                      type="button"
+                      onClick={() => stopScreenShare()}
+                      className="stop-presenting-banner-btn"
+                    >
+                      <IconX size={13} />
+                      <span>Stop Presenting</span>
+                    </button>
+                  )}
+
+                  {studentPresenterId && (
+                    <button
+                      type="button"
+                      onClick={() => handleStopStudentScreenShare(studentPresenterId)}
+                      className="stop-presenting-banner-btn"
+                    >
+                      <IconX size={13} />
+                      <span>Stop Student Share</span>
+                    </button>
+                  )}
+
+                  {!studentPresenterId && pinnedSocketId && (
+                    <button
+                      type="button"
+                      onClick={() => setPinnedSocketId(null)}
+                      className="stop-presenting-banner-btn"
+                      style={{ background: "rgba(99, 102, 241, 0.9)" }}
+                    >
+                      <IconX size={13} />
+                      <span>Unpin Student</span>
+                    </button>
+                  )}
+
+                  {spotlightStream ? (
+                    <video
+                      autoPlay
+                      playsInline
+                      className="unmirrored-video"
+                      ref={(v) => {
+                        if (v && v.srcObject !== spotlightStream) {
+                          v.srcObject = spotlightStream;
+                        }
+                      }}
+                    />
+                  ) : (
+                    <video
+                      ref={handleLocalVideoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className={(isSharingScreen || cameraFacingMode === "environment") ? "unmirrored-video" : ""}
+                    />
+                  )}
+
+                  {/* Self PiP in corner whenever Teacher spotlights a student */}
+                  {spotlightStream && (
+                    <div className="student-self-pip">
+                      <video
+                        ref={handleLocalVideoRef}
+                        autoPlay
+                        muted
+                        playsInline
+                        className={cameraFacingMode === "environment" ? "unmirrored-video" : ""}
+                      />
+                      <div className="student-pip-label">
+                        <span>You (Host)</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="main-video-label">
+                    <IconUser size={14} />
+                    <span>
+                      {isSharingScreen
+                        ? `🖥️ ${userName} (You are presenting)`
+                        : studentPresenterId
+                        ? `🖥️ ${spotlightMeta?.userName || activePresenter?.userName || "Student"} is presenting`
+                        : spotlightId
+                        ? `📌 ${spotlightMeta?.userName || "Student"} (Pinned)`
+                        : `${userName} (You - Host)`}
+                    </span>
+                  </div>
+                </div>
 
 
           {/* Admitted Students Grid / Sidebar */}
@@ -1954,8 +2559,23 @@ function Classroom() {
 
               {admittedStudents.map(([sockId, meta]) => {
                 const stream = remoteStreams[sockId];
+                const isStudentPresenting = activePresenter?.socketId === sockId;
+                const isStudentMuted = meta?.micEnabled === false;
+                const isStudentCamOff = meta?.cameraEnabled === false;
+                const isStudentHandRaised = Boolean(meta?.handRaised);
+                const isPinned = pinnedSocketId === sockId;
                 return (
-                  <div className="student-video" key={sockId}>
+                  <div className={`student-video ${isStudentHandRaised ? "hand-raised-tile" : ""} ${isStudentPresenting ? "presenting-tile" : ""}`} key={sockId}>
+                    {isStudentHandRaised && (
+                      <div className="student-hand-badge" title="Hand Raised">
+                        ✋ Raised
+                      </div>
+                    )}
+                    {isStudentPresenting && (
+                      <div className="student-presenting-badge">
+                        🖥️ Presenting
+                      </div>
+                    )}
                     {stream ? (
                       <video
                         autoPlay
@@ -1975,12 +2595,14 @@ function Classroom() {
                           {meta?.userName || "Student"}
                         </span>
                         <span style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
-                          🎤 Live In Session
+                          {isStudentMuted ? "🔇 Muted" : "🎤 Live In Session"}
                         </span>
                       </div>
                     )}
                     <div className="student-label">
                       <span>{meta?.userName || "Student"}</span>
+                      {isStudentMuted && <IconMicOff size={12} style={{ color: "#fb7185", marginLeft: "6px" }} />}
+                      {isStudentCamOff && <IconVideoOff size={12} style={{ color: "#fbbf24", marginLeft: "4px" }} />}
                       {meta?.role === "teacher" && <span style={{ color: "#c084fc", marginLeft: "4px" }}>(Teacher)</span>}
                     </div>
 
@@ -1988,19 +2610,35 @@ function Classroom() {
                     {isTeacher && (
                       <div className="participant-quick-actions">
                         <button
-                          title="Remote Mute"
-                          onClick={() => handleRemoteMuteStudent(sockId)}
-                          className="quick-action-icon"
+                          title={isPinned ? "Unpin" : "Pin to Stage"}
+                          onClick={() => setPinnedSocketId(isPinned ? null : sockId)}
+                          className={`quick-action-icon ${isPinned ? "active-pin" : ""}`}
                         >
-                          <IconMicOff size={14} />
+                          📌
                         </button>
                         <button
-                          title="Remote Video Off"
-                          onClick={() => handleRemoteVideoToggle(sockId)}
+                          title={isStudentMuted ? "Unmute Student" : "Mute Student"}
+                          onClick={() => handleRemoteMuteStudent(sockId, isStudentMuted)}
                           className="quick-action-icon"
                         >
-                          <IconVideoOff size={14} />
+                          {isStudentMuted ? <IconMic size={14} /> : <IconMicOff size={14} />}
                         </button>
+                        <button
+                          title={isStudentCamOff ? "Enable Camera" : "Turn Off Camera"}
+                          onClick={() => handleRemoteVideoToggle(sockId, isStudentCamOff)}
+                          className="quick-action-icon"
+                        >
+                          {isStudentCamOff ? <IconVideo size={14} /> : <IconVideoOff size={14} />}
+                        </button>
+                        {isStudentPresenting && (
+                          <button
+                            title="Stop Screen Share"
+                            onClick={() => handleStopStudentScreenShare(sockId)}
+                            className="quick-action-icon danger"
+                          >
+                            <IconX size={14} />
+                          </button>
+                        )}
                         <button
                           title="Kick from Class"
                           onClick={() => handleKickStudent(sockId, meta?.userName)}
@@ -2013,8 +2651,11 @@ function Classroom() {
                   </div>
                 );
               })}
+            </div>
           </div>
         </div>
+              );
+          })()}
 
         {/* TEACHER HOST MANAGEMENT DRAWER / MODAL */}
         {isTeacher && showHostPanel && (
@@ -2086,10 +2727,19 @@ function Classroom() {
             {/* TAB 2: ACTIVE PARTICIPANTS MANAGEMENT */}
             {hostPanelTab === "active" && (
               <div className="drawer-tab-content">
-                <button onClick={handleMuteAll} className="mute-all-btn">
-                  <IconMicOff size={14} />
-                  <span>Mute All Students</span>
-                </button>
+                <div style={{ display: "flex", gap: "8px", marginBottom: "10px" }}>
+                  <button onClick={handleMuteAll} className="mute-all-btn" style={{ flex: 1, marginBottom: 0 }}>
+                    <IconMicOff size={14} />
+                    <span>Mute All</span>
+                  </button>
+                  <button
+                    onClick={handleLowerAllHands}
+                    className="mute-all-btn"
+                    style={{ flex: 1, marginBottom: 0, background: "rgba(245, 158, 11, 0.16)", borderColor: "rgba(245, 158, 11, 0.4)", color: "#fcd34d" }}
+                  >
+                    <span>✋ Lower Hands</span>
+                  </button>
+                </div>
 
                 {admittedStudents.length === 0 ? (
                   <div className="drawer-empty-msg">No other participants currently in room.</div>
@@ -2097,29 +2747,55 @@ function Classroom() {
                   <div className="active-students-list">
                     {admittedStudents.map(([sockId]) => {
                       const meta = remoteUserData[sockId] || {};
+                      const isMuted = meta.micEnabled === false;
+                      const isCamOff = meta.cameraEnabled === false;
+                      const isPresenting = activePresenter?.socketId === sockId;
                       return (
                         <div key={sockId} className="active-student-row">
                           <div>
-                            <strong>{meta.userName || "Student"}</strong>
-                            <span className="waiting-student-sub">{meta.role || "student"}</span>
+                            <strong>
+                              {meta.userName || "Student"} {meta.handRaised ? "✋" : ""} {isPresenting ? "🖥️" : ""}
+                            </strong>
+                            <span className="waiting-student-sub">
+                              {isMuted ? "Muted" : "Mic On"} • {isCamOff ? "Cam Off" : "Cam On"}
+                            </span>
                           </div>
                           <div className="host-action-buttons">
                             <button
-                              onClick={() => handleRemoteMuteStudent(sockId)}
+                              onClick={() => handleRemoteMuteStudent(sockId, isMuted)}
                               className="action-btn-small"
-                              title="Remote Mute"
+                              title={isMuted ? "Request Unmute" : "Remote Mute"}
                             >
-                              <IconMicOff size={12} />
-                              <span>Mute</span>
+                              {isMuted ? <IconMic size={12} /> : <IconMicOff size={12} />}
+                              <span>{isMuted ? "Unmute" : "Mute"}</span>
                             </button>
                             <button
-                              onClick={() => handleRemoteVideoToggle(sockId)}
+                              onClick={() => handleRemoteVideoToggle(sockId, isCamOff)}
                               className="action-btn-small"
-                              title="Turn Off Video"
+                              title={isCamOff ? "Enable Video" : "Turn Off Video"}
                             >
-                              <IconVideoOff size={12} />
-                              <span>Video Off</span>
+                              {isCamOff ? <IconVideo size={12} /> : <IconVideoOff size={12} />}
+                              <span>{isCamOff ? "Cam On" : "Cam Off"}</span>
                             </button>
+                            {meta.handRaised && (
+                              <button
+                                onClick={() => handleLowerHand(sockId)}
+                                className="action-btn-small"
+                                title="Lower Hand"
+                              >
+                                <span>✋ Lower</span>
+                              </button>
+                            )}
+                            {isPresenting && (
+                              <button
+                                onClick={() => handleStopStudentScreenShare(sockId)}
+                                className="action-btn-small danger"
+                                title="Stop Screen Share"
+                              >
+                                <IconX size={12} />
+                                <span>Stop Share</span>
+                              </button>
+                            )}
                             <button
                               onClick={() => handleKickStudent(sockId, meta.userName)}
                               className="action-btn-small danger"
@@ -2205,7 +2881,6 @@ function Classroom() {
             )}
           </aside>
         )}
-      </div>
       </>
       )}
 
@@ -2221,12 +2896,19 @@ function Classroom() {
           <span className="btn-label">{cameraEnabled ? "Camera ON" : "Camera OFF"}</span>
         </button>
 
+        {hasMultipleCameras && (
+          <button onClick={switchCamera} className="ctrl-btn" title="Switch Front / Rear Camera">
+            <span className="btn-icon">🔄</span>
+            <span className="btn-label">Flip Cam</span>
+          </button>
+        )}
+
         {/* Screen Share Button */}
         <button
           onClick={
             !isTeacher && !classroomSettings.allowStudentScreenShare
               ? () => showToast("🔒 Screen sharing is restricted to Teacher only.")
-              : isSharingScreen ? stopScreenShare : startScreenShare
+              : isSharingScreen ? () => stopScreenShare() : startScreenShare
           }
           className={`ctrl-btn ${isSharingScreen ? "active screen-active" : ""} ${!isTeacher && !classroomSettings.allowStudentScreenShare ? "restricted" : ""}`}
           title={
@@ -2240,6 +2922,18 @@ function Classroom() {
           <span className="btn-icon"><IconScreenShare size={18} /></span>
           <span className="btn-label">{isSharingScreen ? "Stop Share" : "Share"}</span>
         </button>
+
+        {/* Google Meet Style Raise Hand Button (Students) */}
+        {!isTeacher && (
+          <button
+            onClick={toggleHandRaise}
+            className={`ctrl-btn ${handRaised ? "active hand-active" : ""}`}
+            title={handRaised ? "Lower Hand" : "Raise Hand"}
+          >
+            <span className="btn-icon">✋</span>
+            <span className="btn-label">{handRaised ? "Lower" : "Hand"}</span>
+          </button>
+        )}
 
         {/* Classroom Chat (Layer 5: Trust >= 40) */}
         <button
@@ -2505,6 +3199,61 @@ function Classroom() {
         role={role}
         socketRef={socketRef}
       />
+
+      {/* Cryptographic Hash-Chained Audit Ledger Modal */}
+      <AuditTrailModal
+        isOpen={auditModalOpen}
+        onClose={() => setAuditModalOpen(false)}
+        classroomId={cleanClassroomId}
+      />
+
+      {/* MOBILE PRESENTATION PICKER MODAL (When Android WebView lacks getDisplayMedia) */}
+      {showMobilePresentModal && (
+        <div className="leave-modal-overlay" onClick={() => setShowMobilePresentModal(false)}>
+          <div className="leave-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="leave-modal-icon-wrap">
+              <span className="leave-modal-icon">🖥️</span>
+            </div>
+            <h3 className="leave-modal-title">Present on Mobile</h3>
+            <p className="leave-modal-desc">
+              Android WebView does not support full-OS screen capture directly. You can present an image/slide live onto the classroom stage or switch to your rear camera to show a board/notebook!
+            </p>
+            <div className="leave-modal-actions">
+              <label className="leave-modal-btn primary" style={{ cursor: "pointer", textAlign: "center" }}>
+                <span>🖼️ Share Image / Slide Live</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) startImageSlideShare(file);
+                  }}
+                />
+              </label>
+              {hasMultipleCameras && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobilePresentModal(false);
+                    switchCamera();
+                  }}
+                  className="leave-modal-btn warning"
+                >
+                  📷 Switch to {cameraFacingMode === "user" ? "Rear" : "Front"} Camera
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowMobilePresentModal(false)}
+                className="leave-modal-btn cancel"
+              >
+                ✕ Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* LEAVE CONFIRMATION MODAL */}
       {showLeaveConfirmModal && (

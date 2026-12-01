@@ -91,6 +91,8 @@ const classroomExamSubmissions = new Map();
 const classroomResources = new Map();
 // classroomId -> { allowStudentChat: true, allowStudentScreenShare: false, isLocked: false }
 const classroomSettings = new Map();
+// classroomId -> { socketId, userName, role }
+const classroomPresenters = new Map();
 
 app.set("io", io);
 app.set("classroomWaitingRooms", classroomWaitingRooms);
@@ -101,6 +103,7 @@ app.set("classroomExams", classroomExams);
 app.set("classroomExamSubmissions", classroomExamSubmissions);
 app.set("classroomResources", classroomResources);
 app.set("classroomSettings", classroomSettings);
+app.set("classroomPresenters", classroomPresenters);
 
 const initAdmittedStudentTrust = (sock, cleanClassroomId) => {
   if (!sock) return;
@@ -137,13 +140,16 @@ io.on("connection", (socket) => {
   // ========================================
   // JOIN CLASSROOM
   // ========================================
-  socket.on("join-classroom", ({ classroomId, role, userName, userEmail, userId }) => {
+  socket.on("join-classroom", ({ classroomId, role, userName, userEmail, userId, micEnabled, cameraEnabled, handRaised }) => {
     const cleanClassroomId = String(classroomId || "").trim().toUpperCase();
     socket.data.classroomId = cleanClassroomId;
     socket.data.role = role;
     socket.data.userName = userName || (role === "teacher" ? "Teacher" : "Student");
     socket.data.userEmail = userEmail || "";
     socket.data.userId = userId || "";
+    socket.data.micEnabled = typeof micEnabled === "boolean" ? micEnabled : true;
+    socket.data.cameraEnabled = typeof cameraEnabled === "boolean" ? cameraEnabled : true;
+    socket.data.handRaised = Boolean(handRaised);
 
     // Single Active Session & Unauthorized Session Enforcement
     if (userId || userEmail) {
@@ -206,7 +212,10 @@ io.on("connection", (socket) => {
                 socketId: sockId,
                 role: existingSocket.data.role,
                 userName: existingSocket.data.userName,
-                avatar: existingSocket.data.avatar
+                avatar: existingSocket.data.avatar,
+                micEnabled: existingSocket.data.micEnabled !== false,
+                cameraEnabled: existingSocket.data.cameraEnabled !== false,
+                handRaised: Boolean(existingSocket.data.handRaised)
               });
             }
           }
@@ -214,6 +223,15 @@ io.on("connection", (socket) => {
       }
 
       socket.emit("existing-users", { users: existingUsers });
+
+      // Notify teacher if someone is currently presenting
+      const currentPresenter = classroomPresenters.get(cleanClassroomId);
+      if (currentPresenter && currentPresenter.socketId !== socket.id) {
+        socket.emit("participant-screen-share-changed", {
+          ...currentPresenter,
+          isSharing: true
+        });
+      }
 
       // Initialize teacher trust session
       trustEngine.getOrCreateSession(cleanClassroomId, socket.id, {
@@ -290,13 +308,24 @@ io.on("connection", (socket) => {
                 existingUsers.push({
                   socketId: sockId,
                   role: s.data.role,
-                  userName: s.data.userName
+                  userName: s.data.userName,
+                  micEnabled: s.data.micEnabled !== false,
+                  cameraEnabled: s.data.cameraEnabled !== false,
+                  handRaised: Boolean(s.data.handRaised)
                 });
               }
             }
           });
         }
         socket.emit("existing-users", { users: existingUsers });
+        // Notify admitted student if someone is currently presenting
+        const activePresenter = classroomPresenters.get(cleanClassroomId);
+        if (activePresenter && activePresenter.socketId !== socket.id) {
+          socket.emit("participant-screen-share-changed", {
+            ...activePresenter,
+            isSharing: true
+          });
+        }
         initAdmittedStudentTrust(socket, cleanClassroomId);
         return;
       }
@@ -410,13 +439,23 @@ io.on("connection", (socket) => {
               existingUsers.push({
                 socketId: sockId,
                 role: s.data.role,
-                userName: s.data.userName
+                userName: s.data.userName,
+                micEnabled: s.data.micEnabled !== false,
+                cameraEnabled: s.data.cameraEnabled !== false,
+                handRaised: Boolean(s.data.handRaised)
               });
             }
           }
         });
       }
       studentSocket.emit("existing-users", { users: existingUsers });
+      const activePresenter = classroomPresenters.get(cleanClassroomId);
+      if (activePresenter && activePresenter.socketId !== studentSocket.id) {
+        studentSocket.emit("participant-screen-share-changed", {
+          ...activePresenter,
+          isSharing: true
+        });
+      }
       initAdmittedStudentTrust(studentSocket, cleanClassroomId);
     }
 
@@ -464,7 +503,10 @@ io.on("connection", (socket) => {
       socketId: studentSocket ? studentSocket.id : socketId,
       role: "student",
       userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-      userEmail: studentEmail || ""
+      userEmail: studentEmail || "",
+      micEnabled: studentSocket ? studentSocket.data.micEnabled !== false : true,
+      cameraEnabled: studentSocket ? studentSocket.data.cameraEnabled !== false : true,
+      handRaised: studentSocket ? Boolean(studentSocket.data.handRaised) : false
     });
 
     const teachers = classroomTeachers.get(cleanClassroomId);
@@ -474,7 +516,10 @@ io.on("connection", (socket) => {
           socketId: studentSocket ? studentSocket.id : socketId,
           role: "student",
           userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-          userEmail: studentEmail || ""
+          userEmail: studentEmail || "",
+          micEnabled: studentSocket ? studentSocket.data.micEnabled !== false : true,
+          cameraEnabled: studentSocket ? studentSocket.data.cameraEnabled !== false : true,
+          handRaised: studentSocket ? Boolean(studentSocket.data.handRaised) : false
         });
       });
     }
@@ -544,35 +589,206 @@ io.on("connection", (socket) => {
 
     const cleanClassroomId = String(classroomId || socket.data.classroomId || "").trim().toUpperCase();
     const studentSocket = io.sockets.sockets.get(socketId);
+    let leftUserName = "Student";
+
     if (studentSocket) {
+      leftUserName = studentSocket.data.userName || "Student";
+      studentSocket.data.status = "rejected";
       studentSocket.emit("kicked-from-class", {
         message: reason || "You were removed from the classroom by the teacher."
       });
       studentSocket.leave(cleanClassroomId);
+
+      // Revoke pre-admitted status so kicked student cannot auto-rejoin without approval
+      const admittedSet = classroomAdmittedStudents.get(cleanClassroomId);
+      if (admittedSet) {
+        admittedSet.delete(studentSocket.id);
+        if (studentSocket.data.userEmail) admittedSet.delete(studentSocket.data.userEmail.toLowerCase());
+        if (studentSocket.data.userId) admittedSet.delete(studentSocket.data.userId);
+        if (studentSocket.data.userName) admittedSet.delete(studentSocket.data.userName.toLowerCase());
+      }
+      const statusMap = classroomStudentStatus.get(cleanClassroomId);
+      if (statusMap) {
+        if (studentSocket.data.userEmail) statusMap.delete(studentSocket.data.userEmail.toLowerCase());
+        if (studentSocket.data.userId) statusMap.delete(studentSocket.data.userId);
+        if (studentSocket.data.userName) statusMap.delete(studentSocket.data.userName.toLowerCase());
+        statusMap.delete(studentSocket.id);
+      }
     }
 
-    socket.to(cleanClassroomId).emit("user-left", { socketId });
+    // Clear active presenter if the kicked student was presenting
+    const activePresenter = classroomPresenters.get(cleanClassroomId);
+    if (activePresenter && activePresenter.socketId === socketId) {
+      classroomPresenters.delete(cleanClassroomId);
+      io.to(cleanClassroomId).emit("participant-screen-share-changed", {
+        socketId,
+        userName: leftUserName,
+        role: "student",
+        isSharing: false
+      });
+    }
+
+    io.to(cleanClassroomId).emit("user-left", { socketId, userName: leftUserName, role: "student" });
     console.log(`🚫 Teacher kicked student ${socketId} from ${cleanClassroomId}`);
   });
 
 
   // ========================================
-  // TEACHER REMOTE MODERATION (MUTE / VIDEO OFF)
+  // TEACHER REMOTE MODERATION (MUTE / VIDEO OFF / STOP SHARE / HANDS)
   // ========================================
   socket.on("teacher-remote-mute", ({ targetSocketId, mute }) => {
     if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = socket.data.classroomId;
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.data.micEnabled = !mute;
+    }
     io.to(targetSocketId).emit("force-mic-state", { mute });
+    if (cleanClassroomId) {
+      const teachers = classroomTeachers.get(cleanClassroomId);
+      teachers?.forEach((tId) => {
+        io.to(tId).emit("participant-media-state-changed", {
+          socketId: targetSocketId,
+          micEnabled: !mute
+        });
+      });
+    }
   });
 
   socket.on("teacher-remote-video", ({ targetSocketId, videoOff }) => {
     if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = socket.data.classroomId;
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.data.cameraEnabled = !videoOff;
+    }
     io.to(targetSocketId).emit("force-camera-state", { videoOff });
+    if (cleanClassroomId) {
+      const teachers = classroomTeachers.get(cleanClassroomId);
+      teachers?.forEach((tId) => {
+        io.to(tId).emit("participant-media-state-changed", {
+          socketId: targetSocketId,
+          cameraEnabled: !videoOff
+        });
+      });
+    }
   });
 
   socket.on("teacher-mute-all", ({ classroomId }) => {
     if (socket.data.role !== "teacher") return;
-    // Broadcast to all students in room to mute
-    socket.to(classroomId).emit("force-mic-state", { mute: true });
+    const cleanClassroomId = String(classroomId || socket.data.classroomId || "").trim().toUpperCase();
+    const room = io.sockets.adapter.rooms.get(cleanClassroomId);
+    const teachers = classroomTeachers.get(cleanClassroomId);
+
+    if (room) {
+      room.forEach((sockId) => {
+        const s = io.sockets.sockets.get(sockId);
+        if (s && s.data.role !== "teacher") {
+          s.data.micEnabled = false;
+          s.emit("force-mic-state", { mute: true });
+          teachers?.forEach((tId) => {
+            io.to(tId).emit("participant-media-state-changed", {
+              socketId: sockId,
+              micEnabled: false
+            });
+          });
+        }
+      });
+    }
+  });
+
+  socket.on("teacher-stop-screen-share", ({ targetSocketId }) => {
+    if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = socket.data.classroomId;
+    if (!cleanClassroomId) return;
+
+    if (targetSocketId) {
+      io.to(targetSocketId).emit("force-stop-screen-share", {
+        reason: "The teacher stopped your screen presentation."
+      });
+    }
+    const currentPresenter = classroomPresenters.get(cleanClassroomId);
+    if (currentPresenter && (!targetSocketId || currentPresenter.socketId === targetSocketId)) {
+      classroomPresenters.delete(cleanClassroomId);
+      io.to(cleanClassroomId).emit("participant-screen-share-changed", {
+        socketId: currentPresenter.socketId,
+        userName: currentPresenter.userName,
+        role: currentPresenter.role,
+        isSharing: false
+      });
+    }
+  });
+
+  socket.on("teacher-lower-hand", ({ targetSocketId }) => {
+    if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = socket.data.classroomId;
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.data.handRaised = false;
+      targetSocket.emit("force-hand-lowered");
+    }
+    if (cleanClassroomId) {
+      const teachers = classroomTeachers.get(cleanClassroomId);
+      teachers?.forEach((tId) => {
+        io.to(tId).emit("participant-media-state-changed", {
+          socketId: targetSocketId,
+          handRaised: false
+        });
+      });
+    }
+  });
+
+  socket.on("teacher-lower-all-hands", () => {
+    if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = socket.data.classroomId;
+    if (!cleanClassroomId) return;
+    const room = io.sockets.adapter.rooms.get(cleanClassroomId);
+    const teachers = classroomTeachers.get(cleanClassroomId);
+    if (room) {
+      room.forEach((sockId) => {
+        const s = io.sockets.sockets.get(sockId);
+        if (s && s.data.handRaised) {
+          s.data.handRaised = false;
+          s.emit("force-hand-lowered");
+          teachers?.forEach((tId) => {
+            io.to(tId).emit("participant-media-state-changed", {
+              socketId: sockId,
+              handRaised: false
+            });
+          });
+        }
+      });
+    }
+  });
+
+  // Live Media State Sync (Mic / Camera / Raise Hand)
+  socket.on("media-state-changed", ({ micEnabled, cameraEnabled, handRaised }) => {
+    const cleanClassroomId = socket.data.classroomId;
+    if (!cleanClassroomId) return;
+
+    const payload = { socketId: socket.id, userName: socket.data.userName, role: socket.data.role };
+    if (typeof micEnabled === "boolean") {
+      socket.data.micEnabled = micEnabled;
+      payload.micEnabled = micEnabled;
+    }
+    if (typeof cameraEnabled === "boolean") {
+      socket.data.cameraEnabled = cameraEnabled;
+      payload.cameraEnabled = cameraEnabled;
+    }
+    if (typeof handRaised === "boolean") {
+      socket.data.handRaised = handRaised;
+      payload.handRaised = handRaised;
+    }
+
+    if (socket.data.role === "teacher") {
+      socket.to(cleanClassroomId).emit("participant-media-state-changed", payload);
+    } else {
+      // Preserve student isolation: notify teachers only
+      const teachers = classroomTeachers.get(cleanClassroomId);
+      teachers?.forEach((tId) => {
+        io.to(tId).emit("participant-media-state-changed", payload);
+      });
+    }
   });
 
 
@@ -815,6 +1031,25 @@ io.on("connection", (socket) => {
           message: `Screen sharing denied. Your continuous trust score (${session.trustScore}) must be >= 70.`
         });
         return;
+      }
+    }
+
+    if (isSharing) {
+      const prevPresenter = classroomPresenters.get(cleanClassroomId);
+      if (prevPresenter && prevPresenter.socketId !== socket.id) {
+        io.to(prevPresenter.socketId).emit("force-stop-screen-share", {
+          reason: `${socket.data.userName || "Another participant"} started presenting.`
+        });
+      }
+      classroomPresenters.set(cleanClassroomId, {
+        socketId: socket.id,
+        userName: socket.data.userName,
+        role: socket.data.role
+      });
+    } else {
+      const currentPresenter = classroomPresenters.get(cleanClassroomId);
+      if (currentPresenter && currentPresenter.socketId === socket.id) {
+        classroomPresenters.delete(cleanClassroomId);
       }
     }
 
@@ -1290,6 +1525,18 @@ io.on("connection", (socket) => {
     trustEngine.removeParticipant(classroomId, sock.id);
     threatDetector.cleanupParticipant(sock.id);
 
+    // Clear active presenter if leaving user was presenting
+    const currentPresenter = classroomPresenters.get(classroomId);
+    if (currentPresenter && currentPresenter.socketId === sock.id) {
+      classroomPresenters.delete(classroomId);
+      io.to(classroomId).emit("participant-screen-share-changed", {
+        socketId: sock.id,
+        userName: sock.data.userName || "Participant",
+        role: sock.data.role,
+        isSharing: false
+      });
+    }
+
     if (classroomWaitingRooms.has(classroomId)) {
       const remaining = classroomWaitingRooms.get(classroomId).filter((s) => s.socketId !== sock.id);
       classroomWaitingRooms.set(classroomId, remaining);
@@ -1350,6 +1597,7 @@ io.on("connection", (socket) => {
       message: "The teacher has ended this classroom session for all students."
     });
     classroomWaitingRooms.delete(cleanClassroomId);
+    classroomPresenters.delete(cleanClassroomId);
   });
 
   // ========================================
