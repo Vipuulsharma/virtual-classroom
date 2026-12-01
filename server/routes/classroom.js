@@ -133,16 +133,8 @@ router.post("/:classroomId/knock", (req, res) => {
 
     console.log(`[HTTP KNOCK] 🧑‍🎓 Student (${waitingEntry.userName}) knocked for room ${cleanClassroomId}`);
 
-    // Realtime notification to all connected teachers
+    // Realtime notification to connected teachers only (never leak waiting list to students)
     if (io) {
-      io.to(cleanClassroomId).emit("student-knocking", {
-        student: waitingEntry,
-        classroomId: cleanClassroomId
-      });
-      io.to(cleanClassroomId).emit("waiting-list-update", {
-        waitingStudents: filtered
-      });
-
       const teachers = classroomTeachers.get(cleanClassroomId);
       if (teachers) {
         teachers.forEach((tId) => {
@@ -204,7 +196,6 @@ router.post("/:classroomId/admit", (req, res) => {
       classroomWaitingRooms.set(cleanClassroomId, remaining);
 
       if (io) {
-        io.to(cleanClassroomId).emit("waiting-list-update", { waitingStudents: remaining });
         const teachers = classroomTeachers.get(cleanClassroomId);
         if (teachers) {
           teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: remaining }));
@@ -278,23 +269,17 @@ router.post("/:classroomId/admit", (req, res) => {
         studentSocket.emit("existing-users", { users: existingUsers });
       }
 
-      // Tell teachers and participants that student joined
-      io.to(cleanClassroomId).emit("user-joined", {
-        socketId: studentSocket ? studentSocket.id : (socketId || `admitted_${Date.now()}`),
-        role: "student",
-        userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-        userEmail: studentEmail || ""
-      });
-
+      // Tell ONLY teachers that student joined (preserves student isolation & avoids duplicates)
       const teachers = classroomTeachers.get(cleanClassroomId);
       if (teachers) {
+        const joinedPayload = {
+          socketId: studentSocket ? studentSocket.id : (socketId || `admitted_${Date.now()}`),
+          role: "student",
+          userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
+          userEmail: studentEmail || ""
+        };
         teachers.forEach((tId) => {
-          io.to(tId).emit("user-joined", {
-            socketId: studentSocket ? studentSocket.id : (socketId || `admitted_${Date.now()}`),
-            role: "student",
-            userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-            userEmail: studentEmail || ""
-          });
+          io.to(tId).emit("user-joined", joinedPayload);
         });
       }
     }
@@ -329,7 +314,6 @@ router.post("/:classroomId/reject", (req, res) => {
       classroomWaitingRooms.set(cleanClassroomId, remaining);
 
       if (io) {
-        io.to(cleanClassroomId).emit("waiting-list-update", { waitingStudents: remaining });
         const teachers = classroomTeachers.get(cleanClassroomId);
         if (teachers) {
           teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: remaining }));

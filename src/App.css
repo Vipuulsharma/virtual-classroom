@@ -9353,3 +9353,288 @@ button {
   background: #0f172a;
   color: #94a3b8;
 }
+
+/* ===================================================
+   MINIMAL CLEAN CLASSROOM UI & 20-30 PARTICIPANTS GRID
+   =================================================== */
+.classroom-page {
+  padding: 10px 14px !important;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.classroom-header {
+  padding: 6px 12px !important;
+  margin-bottom: 10px !important;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  gap: 8px;
+}
+
+.classroom-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.classroom-room-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9999px;
+  padding: 3px 8px 3px 10px;
+}
+
+.room-code-text {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  color: var(--primary-light);
+}
+
+.room-copy-btn {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+}
+
+.room-copy-btn:hover {
+  color: #fff;
+}
+
+.header-role-badge {
+  margin-top: 0 !important;
+  font-size: 10px !important;
+  padding: 2px 7px !important;
+}
+
+.classroom-header-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.header-server-pill,
+.host-badge-btn,
+.host-manage-btn {
+  padding: 4px 9px !important;
+  font-size: 11px !important;
+  border-radius: 8px !important;
+  gap: 5px !important;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.classroom-layout {
+  height: calc(100vh - 134px) !important;
+  min-height: 360px !important;
+  grid-template-columns: minmax(0, 1fr) 268px !important;
+  gap: 10px !important;
+}
+
+.teacher-main {
+  min-height: 340px !important;
+  border-radius: 12px !important;
+}
+
+.main-video-label {
+  bottom: 10px !important;
+  left: 10px !important;
+  padding: 5px 10px !important;
+  font-size: 12px !important;
+}
+
+.student-private-container {
+  height: calc(100vh - 134px) !important;
+  gap: 8px !important;
+}
+
+.student-privacy-bar {
+  padding: 5px 12px !important;
+  font-size: 11px !important;
+}
+
+.student-teacher-stage {
+  border-radius: 12px !important;
+  min-height: 340px !important;
+}
+
+.teacher-stage-badge {
+  top: 12px !important;
+  left: 12px !important;
+  padding: 5px 11px !important;
+  font-size: 12px !important;
+}
+
+.student-self-pip {
+  width: 152px !important;
+  bottom: 12px !important;
+  right: 12px !important;
+  border-radius: 10px !important;
+  border-width: 1.5px !important;
+}
+
+.student-sidebar {
+  border-radius: 12px !important;
+  padding: 10px !important;
+  background: rgba(17, 24, 39, 0.92) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.student-sidebar-header {
+  padding: 2px 2px 8px !important;
+}
+
+.student-sidebar-header h3 {
+  font-size: 13px !important;
+  font-weight: 700;
+}
+
+.student-sidebar-header span {
+  font-size: 11px !important;
+  padding: 2px 8px !important;
+}
+
+.student-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  outline: none;
+}
+
+.student-search-input:focus {
+  border-color: rgba(99, 102, 241, 0.6);
+}
+
+.student-list.compact-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+  align-content: start;
+}
+
+.student-list.compact-grid .student-video {
+  aspect-ratio: 4 / 3 !important;
+  border-radius: 8px !important;
+}
+
+.student-list.compact-grid .student-avatar-badge {
+  width: 30px !important;
+  height: 30px !important;
+  font-size: 14px !important;
+}
+
+.student-list.compact-grid .student-label {
+  font-size: 10px !important;
+  padding: 3px 6px !important;
+}
+
+/* Minimal Google Meet Bottom Bar */
+.classroom-controls {
+  margin-top: 10px !important;
+  gap: 8px !important;
+  flex-wrap: wrap;
+}
+
+.classroom-controls .ctrl-btn,
+.classroom-controls .leave-button {
+  padding: 7px 12px !important;
+  font-size: 11px !important;
+  border-radius: 10px !important;
+  gap: 6px !important;
+  min-height: 36px;
+}
+
+.classroom-controls .leave-button {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 700;
+}
+
+/* Minimal Waiting Room Card */
+.waiting-room-card {
+  max-width: 410px !important;
+  padding: 20px 22px !important;
+}
+
+.waiting-spinner-pulse {
+  width: 38px !important;
+  height: 38px !important;
+  margin-bottom: 12px !important;
+}
+
+.waiting-room-card h2 {
+  font-size: 18px !important;
+  margin-bottom: 6px !important;
+}
+
+.waiting-desc {
+  font-size: 12px !important;
+  margin-bottom: 12px !important;
+}
+
+.waiting-av-video-box {
+  width: 168px !important;
+  height: 100px !important;
+}
+
+.waiting-meta-strip {
+  padding: 8px 10px !important;
+  margin-bottom: 14px !important;
+}
+
+.host-management-drawer {
+  width: 330px !important;
+  top: 58px !important;
+  bottom: 68px !important;
+  right: 14px !important;
+}
+
+.knocking-banner {
+  padding: 8px 14px !important;
+  margin-bottom: 8px !important;
+  font-size: 12px;
+}
+
+@media (max-width: 768px) {
+  .classroom-page {
+    padding: 6px 6px 72px 6px !important;
+  }
+
+  .classroom-layout {
+    height: auto !important;
+  }
+
+  .student-private-container {
+    height: auto !important;
+  }
+
+  .student-self-pip {
+    width: 86px !important;
+    height: 60px !important;
+    top: 10px !important;
+    right: 10px !important;
+    bottom: auto !important;
+  }
+
+  .classroom-controls {
+    margin-top: 0 !important;
+  }
+}

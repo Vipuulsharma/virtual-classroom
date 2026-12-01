@@ -127,6 +127,8 @@ function Classroom() {
   const peerConnectionsRef = useRef({});
   const [remoteStreams, setRemoteStreams] = useState({});
   const [remoteUserData, setRemoteUserData] = useState({});
+  const remoteUserDataRef = useRef({});
+  const [studentSearchQuery, setStudentSearchQuery] = useState("");
 
   // Teacher Management State
   const [waitingStudents, setWaitingStudents] = useState([]);
@@ -1090,6 +1092,11 @@ function Classroom() {
     return () => clearInterval(interval);
   }, [cleanClassroomId, isTeacher, admissionStatus, userEmail, userName, currentUserId, executeStudentKnock]);
 
+  // Keep remoteUserDataRef synced so polling loops don't restart on every participant update
+  useEffect(() => {
+    remoteUserDataRef.current = remoteUserData;
+  }, [remoteUserData]);
+
   // 2. Teacher Active Waiting List Polling
   useEffect(() => {
     if (!isTeacher) return;
@@ -1137,7 +1144,7 @@ function Classroom() {
           admittedStudentsRef.current.has(s.socketId) ||
           (s.userEmail && admittedStudentsRef.current.has(s.userEmail.toLowerCase())) ||
           (s.userId && admittedStudentsRef.current.has(s.userId));
-        const isRemoteUser = remoteUserData[s.socketId];
+        const isRemoteUser = remoteUserDataRef.current[s.socketId];
         return !isAdmittedLocal && !isAdmittedRef && !isRemoteUser;
       });
 
@@ -1164,10 +1171,10 @@ function Classroom() {
       }
     };
 
-    const interval = setInterval(pollWaitingStudents, 2500);
+    const interval = setInterval(pollWaitingStudents, 3000);
     pollWaitingStudents();
     return () => clearInterval(interval);
-  }, [cleanClassroomId, isTeacher, remoteUserData]);
+  }, [cleanClassroomId, isTeacher]);
 
   // Peer Connection Setup
   const createPeerConnection = (targetSocketId) => {
@@ -1785,22 +1792,35 @@ function Classroom() {
   };
 
   const handleAdmitAll = () => {
-    if (isTeacher) {
-      waitingStudents.forEach((student) => {
-        if (student.socketId) admittedStudentsRef.current.add(student.socketId);
-        if (student.userEmail) admittedStudentsRef.current.add(student.userEmail.toLowerCase());
-        if (student.userId) admittedStudentsRef.current.add(student.userId);
-        handleAdmitStudent(student.socketId);
-      });
-      if (broadcastChannelRef.current) {
-        broadcastChannelRef.current.postMessage({
-          type: "admission-accepted-all"
-        });
-      }
-      setWaitingStudents([]);
-      setLatestKnocker(null);
-      showToast("Admitted all waiting students!");
+    if (!isTeacher || waitingStudents.length === 0) return;
+    const count = waitingStudents.length;
+
+    waitingStudents.forEach((student) => {
+      if (student.socketId) admittedStudentsRef.current.add(student.socketId);
+      if (student.userEmail) admittedStudentsRef.current.add(student.userEmail.toLowerCase());
+      if (student.userId) admittedStudentsRef.current.add(student.userId);
+      try {
+        const studentKey = student.userEmail ? student.userEmail.toLowerCase() : student.userName;
+        localStorage.setItem(`vc_admitted_${cleanClassroomId}_${studentKey}`, JSON.stringify({ status: "admitted", timestamp: Date.now() }));
+      } catch (e) {}
+    });
+
+    try {
+      localStorage.setItem(`vc_waiting_${cleanClassroomId}`, "[]");
+    } catch (e) {}
+
+    if (socketRef.current && socketRef.current.connected) {
+      socketRef.current.emit("admit-all-students", { classroomId: cleanClassroomId });
+    } else {
+      waitingStudents.forEach((student) => handleAdmitStudent(student.socketId));
     }
+
+    if (broadcastChannelRef.current) {
+      broadcastChannelRef.current.postMessage({ type: "admission-accepted-all" });
+    }
+    setWaitingStudents([]);
+    setLatestKnocker(null);
+    showToast(`Admitted all ${count} waiting students!`);
   };
 
   const handleKickStudent = (studentSocketId, name) => {
@@ -2105,38 +2125,35 @@ function Classroom() {
         </div>
       )}
 
-      {/* TOP HEADER */}
+      {/* TOP HEADER (MINIMAL GOOGLE MEET STYLE) */}
       <div className="classroom-header">
-        <div style={{ display: "flex", alignItems: "center", gap: "16px", flexWrap: "wrap" }}>
+        <div className="classroom-header-left">
           <Link to={isTeacher ? "/teacher-dashboard" : "/student-dashboard"} className="vc-logo" style={{ textDecoration: "none" }}>
-            <div className="vc-logo-icon" style={{ width: "24px", height: "24px" }}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+            <div className="vc-logo-icon" style={{ width: "22px", height: "22px" }}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
               </svg>
             </div>
-            <div className="vc-logo-text" style={{ fontSize: "16px" }}>
+            <div className="vc-logo-text" style={{ fontSize: "14px" }}>
               Virtual<span>Class</span>
             </div>
           </Link>
 
-          <div>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <h2>Room: <span style={{ color: "var(--primary-light)" }}>{classroomId}</span></h2>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(classroomId);
-                  showToast(`📋 Room Code "${classroomId}" copied to clipboard!`);
-                }}
-                title="Copy Room Code"
-                className="room-copy-btn"
-              >
-                <IconCopy size={13} />
-                <span>Copy</span>
-              </button>
-            </div>
+          <div className="classroom-room-pill">
+            <span className="room-code-text">{classroomId}</span>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard.writeText(classroomId);
+                showToast(`📋 Room Code "${classroomId}" copied!`);
+              }}
+              title="Copy Room Code"
+              className="room-copy-btn"
+            >
+              <IconCopy size={12} />
+            </button>
             <span className="header-role-badge">
-              {isTeacher ? "Host (Full Permissions)" : "Admitted Student"}
+              {isTeacher ? "Host" : "Student"}
             </span>
           </div>
 
@@ -2146,9 +2163,9 @@ function Classroom() {
               type="button"
               onClick={() => setShowMobileHeaderDetails(!showMobileHeaderDetails)}
               className="mobile-header-pill-btn"
-              title="Toggle Security Details"
+              title="Toggle Info"
             >
-              <span>{showMobileHeaderDetails ? "Hide Status ▲" : "Security & Info ▼"}</span>
+              <span>{showMobileHeaderDetails ? "Hide ▲" : "Info ▼"}</span>
             </button>
             <button
               type="button"
@@ -2156,14 +2173,14 @@ function Classroom() {
               className="mobile-header-leave-btn"
               title="Leave Session"
             >
-              <IconPhoneOff size={13} />
+              <IconPhoneOff size={12} />
               <span>Leave</span>
             </button>
           </div>
         </div>
 
         <div className={`classroom-header-badges ${showMobileHeaderDetails ? "mobile-expanded" : ""}`}>
-          {/* Continuous Trust Badge & Dynamic Capability Matrix */}
+          {/* Continuous Trust Badge */}
           <TrustStatusBadge
             trustScore={trustScore}
             capabilities={capabilities}
@@ -2178,36 +2195,36 @@ function Classroom() {
             isTeacher={isTeacher}
           />
 
-          {/* Server Connection Status Pill */}
+          {/* Compact Server Status */}
           <button
             type="button"
             onClick={() => setIsBackendModalOpen(true)}
-            title="Configure Live Backend Server"
+            title="Live Backend Server Settings"
             className="header-server-pill"
             style={{
-              background: serverOnline ? "rgba(16, 185, 129, 0.15)" : "rgba(245, 158, 11, 0.15)",
-              border: `1px solid ${serverOnline ? "rgba(16, 185, 129, 0.4)" : "rgba(245, 158, 11, 0.4)"}`,
+              background: serverOnline ? "rgba(16, 185, 129, 0.14)" : "rgba(245, 158, 11, 0.14)",
+              border: `1px solid ${serverOnline ? "rgba(16, 185, 129, 0.35)" : "rgba(245, 158, 11, 0.35)"}`,
               color: serverOnline ? "#6ee7b7" : "#fcd34d"
             }}
           >
-            <IconServer size={14} />
-            <span>{serverOnline ? "Server Live" : "Server Config"}</span>
+            <IconServer size={12} />
+            <span>{serverOnline ? "Live" : "Server"}</span>
           </button>
 
-          {/* Latency & Adaptive SFU Diagnostics Pill */}
+          {/* Compact SFU / Latency Diagnostics */}
           <button
             type="button"
             onClick={() => setDiagnosticsOpen(true)}
-            title="Open Network Diagnostics, Latency (RTT) & Adaptive SFU Testing"
+            title="Network Diagnostics & Adaptive SFU"
             className="header-server-pill"
             style={{
-              background: "rgba(99, 102, 241, 0.15)",
-              border: "1px solid rgba(99, 102, 241, 0.4)",
+              background: "rgba(99, 102, 241, 0.14)",
+              border: "1px solid rgba(99, 102, 241, 0.35)",
               color: "#a5b4fc"
             }}
           >
-            <IconZap size={14} />
-            <span>SFU & Latency (RTT)</span>
+            <IconZap size={12} />
+            <span>RTT</span>
           </button>
 
           {/* Waiting Room Counter for Teacher */}
@@ -2218,9 +2235,10 @@ function Classroom() {
                 setHostPanelTab("waiting");
               }}
               className="host-badge-btn"
+              title="Waiting Room"
             >
-              <IconClock size={14} />
-              <span>Waiting Room</span>
+              <IconClock size={12} />
+              <span>Lobby</span>
               {waitingStudents.length > 0 && (
                 <span className="waiting-counter-badge">{waitingStudents.length}</span>
               )}
@@ -2235,25 +2253,12 @@ function Classroom() {
                 setHostPanelTab("active");
               }}
               className="host-manage-btn"
+              title="Manage Participants"
             >
-              <IconUsers size={14} />
-              <span>Manage Students ({admittedStudents.length})</span>
+              <IconUsers size={12} />
+              <span>People ({admittedStudents.length})</span>
             </button>
           )}
-
-          <div className="classroom-status" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-            <span
-              style={{
-                width: "8px",
-                height: "8px",
-                borderRadius: "50%",
-                background: "#10b981",
-                boxShadow: "0 0 8px #10b981",
-                display: "inline-block"
-              }}
-            />
-            <span>{isTeacher ? `Live (${admittedStudents.length} Students)` : "Connected with Teacher"}</span>
-          </div>
         </div>
       </div>
 
@@ -2546,18 +2551,33 @@ function Classroom() {
           {/* Admitted Students Grid / Sidebar */}
           <div className="student-sidebar">
             <div className="student-sidebar-header">
-              <h3>Admitted Students</h3>
+              <h3>Participants</h3>
               <span>{admittedStudents.length}</span>
             </div>
 
-            <div className="student-list">
+            {admittedStudents.length > 4 && (
+              <input
+                type="text"
+                className="student-search-input"
+                placeholder="Search student..."
+                value={studentSearchQuery}
+                onChange={(e) => setStudentSearchQuery(e.target.value)}
+              />
+            )}
+
+            <div className={`student-list ${admittedStudents.length > 3 ? "compact-grid" : ""}`}>
               {admittedStudents.length === 0 && (
                 <div className="no-students">
-                  No students have been admitted yet. Check the Waiting Room.
+                  No students admitted yet.
                 </div>
               )}
 
-              {admittedStudents.map(([sockId, meta]) => {
+              {admittedStudents
+                .filter(([, meta]) =>
+                  !studentSearchQuery.trim() ||
+                  (meta?.userName || "").toLowerCase().includes(studentSearchQuery.trim().toLowerCase())
+                )
+                .map(([sockId, meta]) => {
                 const stream = remoteStreams[sockId];
                 const isStudentPresenting = activePresenter?.socketId === sockId;
                 const isStudentMuted = meta?.micEnabled === false;
@@ -2741,11 +2761,26 @@ function Classroom() {
                   </button>
                 </div>
 
+                {admittedStudents.length > 4 && (
+                  <input
+                    type="text"
+                    className="student-search-input"
+                    placeholder="Filter by name..."
+                    value={studentSearchQuery}
+                    onChange={(e) => setStudentSearchQuery(e.target.value)}
+                  />
+                )}
+
                 {admittedStudents.length === 0 ? (
                   <div className="drawer-empty-msg">No other participants currently in room.</div>
                 ) : (
                   <div className="active-students-list">
-                    {admittedStudents.map(([sockId]) => {
+                    {admittedStudents
+                      .filter(([, meta]) =>
+                        !studentSearchQuery.trim() ||
+                        (meta?.userName || "").toLowerCase().includes(studentSearchQuery.trim().toLowerCase())
+                      )
+                      .map(([sockId]) => {
                       const meta = remoteUserData[sockId] || {};
                       const isMuted = meta.micEnabled === false;
                       const isCamOff = meta.cameraEnabled === false;

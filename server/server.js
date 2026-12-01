@@ -371,15 +371,7 @@ io.on("connection", (socket) => {
         classroomId: cleanClassroomId
       });
 
-      // Notify all teachers in this classroom room AND direct socket IDs
-      io.to(cleanClassroomId).emit("student-knocking", {
-        student: waitingEntry,
-        classroomId: cleanClassroomId
-      });
-      io.to(cleanClassroomId).emit("waiting-list-update", {
-        waitingStudents: filtered
-      });
-
+      // Notify ONLY teachers in this classroom (preserves student privacy & prevents duplicate events)
       const teachers = classroomTeachers.get(cleanClassroomId);
       if (teachers) {
         teachers.forEach((tId) => {
@@ -390,17 +382,8 @@ io.on("connection", (socket) => {
     }
   });
 
-
-  // ========================================
-  // TEACHER ADMITS STUDENT
-  // ========================================
-  socket.on("admit-student", ({ socketId, studentEmail, studentId, studentName, classroomId }) => {
-    // Only teacher can admit
-    if (socket.data.role !== "teacher") return;
-
-    const cleanClassroomId = String(classroomId || socket.data.classroomId || "").trim().toUpperCase();
-    
-    // Multi-criteria lookup for student socket
+  // Helper to admit one student without emitting duplicate events or leaking to peers
+  const admitSingleStudent = (cleanClassroomId, { socketId, studentEmail, studentId, studentName }, { broadcastWaitingList = true } = {}) => {
     let studentSocket = socketId ? io.sockets.sockets.get(socketId) : null;
     if (!studentSocket) {
       for (const [, s] of io.sockets.sockets) {
@@ -422,13 +405,11 @@ io.on("connection", (socket) => {
       studentSocket.leave(`waiting-${cleanClassroomId}`);
       studentSocket.join(cleanClassroomId);
 
-      // Notify student they are admitted
       studentSocket.emit("admission-accepted", {
         classroomId: cleanClassroomId,
         message: "The Teacher has admitted you into the classroom!"
       });
 
-      // Send existing users in room to the newly admitted student
       const room = io.sockets.adapter.rooms.get(cleanClassroomId);
       const existingUsers = [];
       if (room) {
@@ -459,8 +440,7 @@ io.on("connection", (socket) => {
       initAdmittedStudentTrust(studentSocket, cleanClassroomId);
     }
 
-    // Remove from waiting list
-    if (classroomWaitingRooms.has(cleanClassroomId)) {
+    if (broadcastWaitingList && classroomWaitingRooms.has(cleanClassroomId)) {
       const remaining = classroomWaitingRooms.get(cleanClassroomId).filter((s) => {
         if (socketId && s.socketId === socketId) return false;
         if (studentEmail && s.userEmail && s.userEmail.toLowerCase() === studentEmail.toLowerCase()) return false;
@@ -468,21 +448,18 @@ io.on("connection", (socket) => {
         return true;
       });
       classroomWaitingRooms.set(cleanClassroomId, remaining);
-      io.to(cleanClassroomId).emit("waiting-list-update", { waitingStudents: remaining });
       const teachers = classroomTeachers.get(cleanClassroomId);
       if (teachers) {
         teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: remaining }));
       }
     }
 
-    // Update status in status map
     const statusMap = classroomStudentStatus.get(cleanClassroomId) || new Map();
     const studentKey = studentEmail ? studentEmail.toLowerCase() : (studentId || socketId);
     statusMap.set(studentKey, { status: "admitted", userName: studentName, updatedAt: Date.now() });
     if (socketId) statusMap.set(socketId, { status: "admitted", userName: studentName, updatedAt: Date.now() });
     classroomStudentStatus.set(cleanClassroomId, statusMap);
 
-    // Save in classroomAdmittedStudents
     if (!classroomAdmittedStudents.has(cleanClassroomId)) {
       classroomAdmittedStudents.set(cleanClassroomId, new Set());
     }
@@ -496,33 +473,58 @@ io.on("connection", (socket) => {
       statusMap.set(studentName.toLowerCase(), { status: "admitted", userName: studentName, updatedAt: Date.now() });
     }
 
-    console.log(`✅ Teacher admitted student (${studentName || studentEmail || socketId}) into ${cleanClassroomId}`);
+    const teachers = classroomTeachers.get(cleanClassroomId);
+    if (teachers) {
+      const joinedPayload = {
+        socketId: studentSocket ? studentSocket.id : socketId,
+        role: "student",
+        userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
+        userEmail: studentEmail || "",
+        micEnabled: studentSocket ? studentSocket.data.micEnabled !== false : true,
+        cameraEnabled: studentSocket ? studentSocket.data.cameraEnabled !== false : true,
+        handRaised: studentSocket ? Boolean(studentSocket.data.handRaised) : false
+      };
+      teachers.forEach((teacherSockId) => {
+        io.to(teacherSockId).emit("user-joined", joinedPayload);
+      });
+    }
+  };
 
-    // Tell TEACHER and all classroom room participants that this student has joined
-    io.to(cleanClassroomId).emit("user-joined", {
-      socketId: studentSocket ? studentSocket.id : socketId,
-      role: "student",
-      userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-      userEmail: studentEmail || "",
-      micEnabled: studentSocket ? studentSocket.data.micEnabled !== false : true,
-      cameraEnabled: studentSocket ? studentSocket.data.cameraEnabled !== false : true,
-      handRaised: studentSocket ? Boolean(studentSocket.data.handRaised) : false
+  // ========================================
+  // TEACHER ADMITS STUDENT (SINGLE & BATCH)
+  // ========================================
+  socket.on("admit-student", ({ socketId, studentEmail, studentId, studentName, classroomId }) => {
+    if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = String(classroomId || socket.data.classroomId || "").trim().toUpperCase();
+    admitSingleStudent(cleanClassroomId, { socketId, studentEmail, studentId, studentName }, { broadcastWaitingList: true });
+    console.log(`✅ Teacher admitted student (${studentName || studentEmail || socketId}) into ${cleanClassroomId}`);
+  });
+
+  socket.on("admit-all-students", ({ classroomId }) => {
+    if (socket.data.role !== "teacher") return;
+    const cleanClassroomId = String(classroomId || socket.data.classroomId || "").trim().toUpperCase();
+    const list = classroomWaitingRooms.get(cleanClassroomId) || [];
+    if (list.length === 0) return;
+
+    classroomWaitingRooms.set(cleanClassroomId, []);
+    list.forEach((s) => {
+      admitSingleStudent(
+        cleanClassroomId,
+        {
+          socketId: s.socketId,
+          studentEmail: s.userEmail,
+          studentId: s.userId,
+          studentName: s.userName
+        },
+        { broadcastWaitingList: false }
+      );
     });
 
     const teachers = classroomTeachers.get(cleanClassroomId);
     if (teachers) {
-      teachers.forEach((teacherSockId) => {
-        io.to(teacherSockId).emit("user-joined", {
-          socketId: studentSocket ? studentSocket.id : socketId,
-          role: "student",
-          userName: studentName || (studentSocket ? studentSocket.data.userName : "Student"),
-          userEmail: studentEmail || "",
-          micEnabled: studentSocket ? studentSocket.data.micEnabled !== false : true,
-          cameraEnabled: studentSocket ? studentSocket.data.cameraEnabled !== false : true,
-          handRaised: studentSocket ? Boolean(studentSocket.data.handRaised) : false
-        });
-      });
+      teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: [] }));
     }
+    console.log(`✅ Teacher batch-admitted ${list.length} students into ${cleanClassroomId}`);
   });
 
 
@@ -564,7 +566,6 @@ io.on("connection", (socket) => {
         return true;
       });
       classroomWaitingRooms.set(cleanClassroomId, remaining);
-      io.to(cleanClassroomId).emit("waiting-list-update", { waitingStudents: remaining });
       const teachers = classroomTeachers.get(cleanClassroomId);
       if (teachers) {
         teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: remaining }));
@@ -1540,7 +1541,6 @@ io.on("connection", (socket) => {
     if (classroomWaitingRooms.has(classroomId)) {
       const remaining = classroomWaitingRooms.get(classroomId).filter((s) => s.socketId !== sock.id);
       classroomWaitingRooms.set(classroomId, remaining);
-      io.to(classroomId).emit("waiting-list-update", { waitingStudents: remaining });
       const teachers = classroomTeachers.get(classroomId);
       if (teachers) {
         teachers.forEach((tId) => io.to(tId).emit("waiting-list-update", { waitingStudents: remaining }));
